@@ -35,6 +35,11 @@ There's no Mac here, so builds run on GitHub's macOS runners (`.github/workflows
 2. Every push compiles for the simulator (unsigned). That checks the code builds.
 3. **Actions → iOS → Run workflow → testflight** archives, signs and uploads to TestFlight.
 
+**When GitHub's Macs are queued out** ("not acquired by Runner … capacity constraints"), the same
+build runs on Codemagic (`codemagic.yaml`): `ios-check` compiles every push, and `ios-testflight`
+(started by hand on codemagic.io) uploads to TestFlight. Setup is at the top of that file: add the repo,
+and a variable group `app_store` with the same four values as the GitHub secrets.
+
 On a Mac the steps are: `brew install xcodegen && xcodegen generate && open Beam.xcodeproj`.
 Then set the team under Signing and run on a phone.
 

@@ -1,0 +1,82 @@
+# Codemagic (codemagic.io): the same build as .github/workflows/ios.yml, on Codemagic's own Macs —
+# for when GitHub's macOS runners are queued out ("not acquired by Runner … capacity constraints").
+#
+#   ios-check        every push: compile (unsigned). Does the code build?
+#   ios-testflight   started by hand (Start new build → ios-testflight): archive, sign, upload.
+#
+# One-time setup on codemagic.io:
+#   1. Add application → GitHub → VenkyB007/beam-ios → "codemagic.yaml" as the configuration.
+#   2. Team settings → Global variables and secrets → group "app_store", all marked Secure, the same
+#      values as the GitHub secrets: APPLE_TEAM_ID, ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 (the .p8
+#      file's full contents).
+# Signing works as on GitHub: Xcode creates the distribution certificate and profile itself with the
+# App Store Connect key (role Admin), so nothing is uploaded to Codemagic's code-signing pages.
+
+workflows:
+  ios-check:
+    name: iOS build check
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest # App Store Connect requires the iOS 26 SDK (Xcode 26)
+    triggering:
+      events:
+        - push
+    scripts:
+      - name: Generate the Xcode project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build (unsigned)
+        script: |
+          xcodebuild -project Beam.xcodeproj -scheme Beam -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO -quiet build
+
+  ios-testflight:
+    name: iOS TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+      groups:
+        - app_store
+    scripts:
+      - name: Generate the Xcode project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Archive and upload to TestFlight
+        script: |
+          set -e
+          WORK="$(mktemp -d)"
+          KEY="$WORK/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY"
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY"
+                -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+
+          # The build number must grow with every upload, also across GitHub and Codemagic builds:
+          # the UTC time does (GitHub's run numbers are far below it).
+          BUILD="$(date -u +%Y%m%d%H%M)"
+
+          xcodebuild -project Beam.xcodeproj -scheme Beam -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$WORK/Beam.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="$BUILD" \
+            "${AUTH[@]}" -quiet archive
+
+          cat > "$WORK/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+          </dict></plist>
+          PLIST
+
+          xcodebuild -exportArchive -archivePath "$WORK/Beam.xcarchive" \
+            -exportOptionsPlist "$WORK/export.plist" -exportPath "$WORK/export" \
+            "${AUTH[@]}"
+          rm -f "$KEY"
+          echo "Uploaded build $BUILD to TestFlight."
