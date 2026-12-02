@@ -37,6 +37,10 @@ final class NowPlaying {
     var onPlaying: ((Bool) -> Void)?
     /// The web view's cookies: the art proxy sits behind sign-in.
     var cookies: WKHTTPCookieStore?
+    /// A lock-screen scrub to this second (only the app's own solo player enables it).
+    var onSeek: ((Double) -> Void)?
+    /// False while the app's own solo player (NativeSolo) holds the lock screen: rides only here.
+    var ownsLockScreen: () -> Bool = { true }
 
     private var state = State()
     private var artwork: MPMediaItemArtwork?
@@ -52,7 +56,7 @@ final class NowPlaying {
             artwork = nil
             loadArt(s.art)
         }
-        setUpCommands()
+        prepareCommands()
         apply()
     }
 
@@ -63,7 +67,9 @@ final class NowPlaying {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.apply() }
     }
 
-    private func setUpCommands() {
+    /// The buttons' handlers, once. Called at launch too: the app's own solo player needs them
+    /// before the page has ever reported anything.
+    func prepareCommands() {
         guard !commandsReady else { return }
         commandsReady = true
         let c = MPRemoteCommandCenter.shared()
@@ -79,14 +85,20 @@ final class NowPlaying {
         c.stopCommand.addTarget(handler: send("pause"))
         c.nextTrackCommand.addTarget(handler: send("next"))
         c.previousTrackCommand.addTarget(handler: send("prev"))
-        // No scrubbing: in a ride the host's timeline is everyone's.
-        c.changePlaybackPositionCommand.isEnabled = false
+        c.changePlaybackPositionCommand.addTarget { [weak self] e in
+            guard let e = e as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            self?.onSeek?(e.positionTime)
+            return .success
+        }
     }
 
     private func apply() {
+        guard ownsLockScreen() else { return }
         let c = MPRemoteCommandCenter.shared()
         c.nextTrackCommand.isEnabled = state.active && state.next
         c.previousTrackCommand.isEnabled = state.active && state.prev
+        // No scrubbing: in a ride the host's timeline is everyone's.
+        c.changePlaybackPositionCommand.isEnabled = false
         guard state.active else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
@@ -104,8 +116,18 @@ final class NowPlaying {
     }
 
     private func loadArt(_ url: String?) {
+        Self.fetchArt(url, cookies: cookies) { [weak self] artwork in
+            guard let self, self.artURL == url, let artwork else { return }
+            self.artwork = artwork
+            self.apply()
+        }
+    }
+
+    /// Cover art for the lock screen, through the radio's image proxy (behind sign-in: the web
+    /// view's cookies go along). nil when it can't be had.
+    static func fetchArt(_ url: String?, cookies: WKHTTPCookieStore?, done: @escaping @MainActor (MPMediaItemArtwork?) -> Void) {
         guard let url, let u = URL(string: url), u.scheme == "https" else { return }
-        let fetch: ([HTTPCookie]) -> Void = { [weak self] cookies in
+        let fetch: ([HTTPCookie]) -> Void = { cookies in
             let config = URLSessionConfiguration.ephemeral
             cookies.forEach { config.httpCookieStorage?.setCookie($0) }
             var req = URLRequest(url: u)
@@ -114,9 +136,7 @@ final class NowPlaying {
             session.dataTask(with: req) { data, response, _ in
                 let image = (response as? HTTPURLResponse)?.statusCode == 200 ? data.flatMap(UIImage.init(data:)) : nil
                 DispatchQueue.main.async {
-                    guard let self, self.artURL == url, let image else { return }
-                    self.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    self.apply()
+                    MainActor.assumeIsolated { done(image.map { img in MPMediaItemArtwork(boundsSize: img.size) { _ in img } }) }
                 }
             }.resume()
             session.finishTasksAndInvalidate()

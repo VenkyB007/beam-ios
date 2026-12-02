@@ -18,6 +18,7 @@ final class WebViewController: UIViewController {
     private let audioFocus = AudioFocus()
     private let signIn = SignInHandoff()
     private let downloads = Downloads()
+    private let solo = NativeSolo()
 
     /// window.RideWaveApp for the page (public/js/native.js). No update(): TestFlight / the App
     /// Store update this app, so the page never offers the APK here.
@@ -25,6 +26,13 @@ final class WebViewController: UIViewController {
     window.RideWaveApp = Object.assign(window.RideWaveApp || {}, {
       playback: function (json) { window.webkit.messageHandlers.rideWave.postMessage(String(json)); },
       versionCode: function () { return \(Config.build); }
+    });
+    """
+
+    /// window.RideWaveApp.solo(json): the page hands solo listening to the app (NativeSolo, 1.11+).
+    private static let soloScript = """
+    window.RideWaveApp = Object.assign(window.RideWaveApp || {}, {
+      solo: function (json) { window.webkit.messageHandlers.rideWaveSolo.postMessage(String(json)); }
     });
     """
 
@@ -52,6 +60,10 @@ final class WebViewController: UIViewController {
         if Config.nativeNowPlaying {
             config.userContentController.add(WeakScriptHandler(self), name: "rideWave")
             config.userContentController.addUserScript(WKUserScript(source: Self.bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        if Config.nativeSolo {
+            config.userContentController.add(WeakScriptHandler(self), name: "rideWaveSolo")
+            config.userContentController.addUserScript(WKUserScript(source: Self.soloScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
 
         webView = WKWebView(frame: .zero, configuration: config)
@@ -120,12 +132,41 @@ final class WebViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         nowPlaying.cookies = webView.configuration.websiteDataStore.httpCookieStore
+        solo.cookies = webView.configuration.websiteDataStore.httpCookieStore
         // A lock-screen / headset press is the listener deciding: it overrides waiting out a call.
+        // Solo songs the app plays itself take them directly; a ride's go to the page.
         nowPlaying.onAction = { [weak self] action in
-            self?.audioFocus.handBack { self?.dispatch(action) }
+            self?.audioFocus.handBack {
+                guard let self else { return }
+                if self.solo.active { self.solo.remote(action) } else { self.dispatch(action) }
+            }
         }
-        audioFocus.onAction = { [weak self] action in self?.dispatch(action) }
+        nowPlaying.onSeek = { [weak self] at in
+            guard let self, self.solo.active else { return }
+            self.solo.seek(to: at)
+        }
+        nowPlaying.ownsLockScreen = { [weak self] in !(self?.solo.active ?? false) }
+        nowPlaying.prepareCommands()
+        // Calls and headphones: the app's own player if it has the solo queue, else the page. The
+        // notes ("log:…") always go to the page's audio log.
+        audioFocus.onAction = { [weak self] action in
+            guard let self else { return }
+            if self.solo.active && !action.hasPrefix("log:") {
+                self.solo.focus(action)
+                self.dispatch("log:solo \(action)")
+            } else {
+                self.dispatch(action)
+            }
+        }
         nowPlaying.onPlaying = { [weak self] playing in self?.audioFocus.pageState(playing: playing) }
+        solo.onPlaying = { [weak self] playing in self?.audioFocus.nativeState(playing: playing) }
+        solo.send = { [weak self] json in
+            self?.webView.evaluateJavaScript("window.__rwSolo && window.__rwSolo(\(json))", completionHandler: nil)
+        }
+        // Back from the background: the page may have slept through songs; bring it up to date.
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.solo.report(full: true) }
+        }
         audioFocus.onChange = { [weak self] in self?.nowPlaying.reassert() }
         downloads.note = { [weak self] msg in self?.dispatch("log:\(msg)") }
         progressWatch = webView.observe(\.estimatedProgress) { [weak self] _, _ in
@@ -290,7 +331,11 @@ extension WebViewController: WKScriptMessageHandler {
         guard message.frameInfo.isMainFrame, origin.protocol == "https",
               let url = URL(string: "https://\(origin.host)"), Self.isInApp(url),
               let json = message.body as? String else { return }
-        if message.name == "rideWaveBars" { applyBars(json: json) } else { nowPlaying.update(json: json) }
+        switch message.name {
+        case "rideWaveBars": applyBars(json: json)
+        case "rideWaveSolo": solo.handle(json: json)
+        default: nowPlaying.update(json: json)
+        }
     }
 
     /// {color: "#rrggbb", light}: the page switched looks.

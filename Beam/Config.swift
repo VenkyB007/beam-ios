@@ -19,6 +19,10 @@ enum Config {
     /// already does this and the two fight over the lock screen, turn it off.
     static let nativeNowPlaying = true
 
+    /// Solo listening played by the app itself (NativeSolo), so the EarPods and the lock screen wake
+    /// it like Spotify. Off: the page plays solo songs as it did up to 1.10.
+    static let nativeSolo = true
+
     /// Holo, the default look, until the page reports its own (WebViewController.applyBars).
     static let background = UIColor(red: 0x08 / 255.0, green: 0x08 / 255.0, blue: 0x0B / 255.0, alpha: 1)
     /// Beam's headlamp amber.

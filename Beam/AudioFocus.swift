@@ -45,6 +45,9 @@ final class AudioFocus {
 
     private var anchor: AVAudioPlayer?
     private var pagePlaying = false
+    /// The app's own solo player (NativeSolo) is playing: its session is the one a call interrupts.
+    private var nativePlaying = false
+    private var playing: Bool { pagePlaying || nativePlaying }
     private var lastPlayingAt = Date.distantPast
     private var anchorStop: DispatchWorkItem?
 
@@ -66,7 +69,7 @@ final class AudioFocus {
         observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.anchor = nil
-                if self?.pagePlaying == true { self?.startAnchor() }
+                if self?.pagePlaying == true && self?.nativePlaying == false { self?.startAnchor() }
             }
         })
         let watch = CallWatch { [weak self] in MainActor.assumeIsolated { self?.callsChanged() } }
@@ -89,6 +92,19 @@ final class AudioFocus {
             let stop = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.stopAnchor() } }
             anchorStop = stop
             DispatchQueue.main.asyncAfter(deadline: .now() + 20 * 60, execute: stop)
+        }
+    }
+
+    /// What the app's own solo player says. No anchor for it: its music is a session of its own,
+    /// the one iOS interrupts for a call and wakes when it's over. A ride's anchor is let go.
+    func nativeState(playing: Bool) {
+        if playing { lastPlayingAt = Date() }
+        guard playing != nativePlaying else { return }
+        nativePlaying = playing
+        if playing {
+            anchorStop?.cancel()
+            anchorStop = nil
+            anchor?.stop()
         }
     }
 
@@ -125,7 +141,8 @@ final class AudioFocus {
     private func stopAnchor() {
         guard let anchor, anchor.isPlaying else { return }
         anchor.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [])
+        // Never under the app's own music: deactivating would stop it.
+        if !nativePlaying { try? AVAudioSession.sharedInstance().setActive(false, options: []) }
         note("anchor-stop")
     }
 
@@ -151,7 +168,7 @@ final class AudioFocus {
         note(now ? "call-started" : "call-ended")
         if now {
             // Only if Beam was playing (or was, a moment ago: the ring may have paused it first).
-            guard pagePlaying || Date().timeIntervalSince(lastPlayingAt) < 5 || waiting else { return }
+            guard playing || Date().timeIntervalSince(lastPlayingAt) < 5 || waiting else { return }
             takenAway()
         } else if waiting {
             watchForQuiet()
@@ -167,7 +184,7 @@ final class AudioFocus {
             if let r = info[AVAudioSessionInterruptionReasonKey] as? UInt,
                AVAudioSession.InterruptionReason(rawValue: r) == .appWasSuspended { return }
             note("interruption-began")
-            guard pagePlaying || Date().timeIntervalSince(lastPlayingAt) < 5 || waiting else { return }
+            guard playing || Date().timeIntervalSince(lastPlayingAt) < 5 || waiting else { return }
             takenAway()
         case .ended:
             let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
@@ -227,6 +244,7 @@ final class AudioFocus {
         note("resume")
         // The page first; the anchor restarts once the page reports it's playing (pageState).
         pagePlaying = false
+        nativePlaying = false
         onAction?("resume-interrupted")
         onChange?()
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
