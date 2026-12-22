@@ -33,6 +33,8 @@ final class NativeSolo {
         let item: AVPlayerItem
         let base: Double // where the item's stream starts in the song (a live play opened mid-way)
         let live: Bool
+        var direct = false // straight from YouTube (YtDirect), not the server
+        var gain: Float = 1 // YouTube's loudness: a loud song turned down to -14 LUFS
     }
 
     /// A report for the page (JSON). The controller hands it to window.__rwSolo.
@@ -65,6 +67,8 @@ final class NativeSolo {
     private var resumeAt = 0.0
     private var prepared: [String: (live: Bool, duration: Double)] = [:]
     private var retries: [String: Int] = [:]
+    private var noDirect: Set<String> = [] // YouTube's own stream failed for it: the server's copy from now on
+    private var userVolume: Float = 1
     private var seq = 0      // every new song bumps it: async work for an older one bails out
     private var cueSeq = 0
     private var topping = false
@@ -100,6 +104,7 @@ final class NativeSolo {
         kvo.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.statusChanged() }
         })
+        Task { await YtDirect.shared.warm() } // visitor data ready before the first tap
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 10), queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -118,7 +123,7 @@ final class NativeSolo {
         case "next": next()
         case "prev": prev()
         case "stop": stop()
-        case "volume": player.volume = Float(max(0, min(1, num(o["volume"]))))
+        case "volume": userVolume = Float(max(0, min(1, num(o["volume"])))); applyVolume()
         case "ack": ack(o)
         case "sync": report(full: true)
         default: break
@@ -294,6 +299,26 @@ final class NativeSolo {
         }
         changed()
         Task { @MainActor in
+            // Instant play: YouTube's own stream, asked for by this phone (~0.2 s), unless the server
+            // already has its levelled copy. The server still prepares the song behind it (exact
+            // length, lyrics) and is the fallback when YouTube says no.
+            if let d = await direct(track) {
+                guard s == seq else { return }
+                let item = AVPlayerItem(url: d.url)
+                item.preferredForwardBufferDuration = 30
+                current = Playing(track: track, item: item, base: 0, live: false, direct: true, gain: d.gain)
+                if position > 0.5 { pendingSeek = position }
+                watch(item)
+                player.insert(item, after: nil)
+                applyVolume()
+                if wantPlay && pendingSeek == nil { player.play() }
+                changed()
+                cueNext()
+                topUp()
+                Task { @MainActor in _ = try? await self.prepare(track) }
+                return
+            }
+            guard s == seq else { return }
             do {
                 let p = try await prepare(track)
                 guard s == seq else { return }
@@ -304,6 +329,7 @@ final class NativeSolo {
                 if !p.live && position > 0.5 { pendingSeek = position }
                 watch(item)
                 player.insert(item, after: nil)
+                applyVolume()
                 if wantPlay && pendingSeek == nil { player.play() }
                 changed()
                 cueNext()
@@ -313,6 +339,17 @@ final class NativeSolo {
                 skipAfterError(track, message: (error as? SoloError)?.message)
             }
         }
+    }
+
+    /// YouTube's own stream for a YouTube song, unless the server already has the levelled copy or
+    /// YouTube's stream failed for it before. nil: use the server.
+    private func direct(_ t: Track) async -> YtDirect.Stream? {
+        guard t.id.hasPrefix("yt:"), !noDirect.contains(t.id), prepared[t.id].map({ !$0.live }) != true else { return nil }
+        return await YtDirect.shared.stream(t.id, lo: quality == "lo")
+    }
+
+    private func applyVolume() {
+        player.volume = userVolume * (current?.gain ?? 1)
     }
 
     private func makeItem(_ t: Track, live: Bool, at: Double) -> AVPlayerItem {
@@ -365,13 +402,22 @@ final class NativeSolo {
         let s = cueSeq
         let track = list[n]
         Task { @MainActor in
-            guard let p = try? await prepare(track), s == cueSeq, current?.item === cur.item,
+            let next: Playing
+            if let d = await direct(track) {
+                Task { @MainActor in _ = try? await self.prepare(track) } // lyrics; the server's copy stays the fallback
+                let item = AVPlayerItem(url: d.url)
+                item.preferredForwardBufferDuration = 30
+                next = Playing(track: track, item: item, base: 0, live: false, direct: true, gain: d.gain)
+            } else {
+                guard let p = try? await prepare(track) else { return }
+                next = Playing(track: track, item: makeItem(track, live: p.live, at: 0), base: 0, live: p.live)
+            }
+            guard s == cueSeq, current?.item === cur.item,
                   nextIndex(manual: false) == n, list.indices.contains(n), list[n].id == track.id else { return }
-            let item = makeItem(track, live: p.live, at: 0)
-            watch(item)
-            if player.canInsert(item, after: cur.item) {
-                player.insert(item, after: cur.item)
-                queued = (n, Playing(track: track, item: item, base: 0, live: p.live))
+            watch(next.item)
+            if player.canInsert(next.item, after: cur.item) {
+                player.insert(next.item, after: cur.item)
+                queued = (n, next)
             }
         }
     }
@@ -400,6 +446,7 @@ final class NativeSolo {
             index = q.index
             current = q.playing
             queued = nil
+            applyVolume()
             heardSeconds = 0
             retries[q.playing.track.id] = 0
             changed()
@@ -425,10 +472,12 @@ final class NativeSolo {
             player.remove(item)
             queued = nil
             prepared[q.playing.track.id] = nil
+            if q.playing.direct { noDirect.insert(q.playing.track.id) }
             return
         }
         guard let cur = current, cur.item === item else { return }
         let id = cur.track.id
+        if cur.direct { noDirect.insert(id) } // the retry below takes the server's copy
         let n = (retries[id] ?? 0) + 1
         retries[id] = n
         prepared[id] = nil
