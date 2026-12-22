@@ -68,6 +68,8 @@ final class NativeSolo {
     private var prepared: [String: (live: Bool, duration: Double)] = [:]
     private var retries: [String: Int] = [:]
     private var noDirect: Set<String> = [] // YouTube's own stream failed for it: the server's copy from now on
+    private var skips: [String: [[Double]]] = [:] // track id → a sponsor's bumper or promo in the upload (SponsorBlock, via the server)
+    private var skipsAsked: Set<String> = []
     private var userVolume: Float = 1
     private var seq = 0      // every new song bumps it: async work for an older one bails out
     private var cueSeq = 0
@@ -291,6 +293,7 @@ final class NativeSolo {
         resumeAt = position
         guard active else { wantPlay = false; status = "idle"; changed(); return }
         let track = list[index]
+        loadSkips(track)
         wantPlay = play
         status = play ? "preparing" : "paused"
         if play {
@@ -348,6 +351,31 @@ final class NativeSolo {
         return await YtDirect.shared.stream(t.id, lo: quality == "lo")
     }
 
+    /// The parts of a YouTube upload that aren't the song (a label's video opening with an ad), asked once.
+    private func loadSkips(_ t: Track) {
+        guard t.id.hasPrefix("yt:"), !skipsAsked.contains(t.id) else { return }
+        skipsAsked.insert(t.id)
+        let path = "/api/skips/" + (t.id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? t.id)
+        Task { @MainActor in
+            guard let r = try? await request(path), r.1 == 200,
+                  let list = (try? JSONSerialization.jsonObject(with: r.0)) as? [[Double]] else { skipsAsked.remove(t.id); return }
+            skips[t.id] = list
+            skipAds()
+        }
+    }
+
+    /// Jump past an ad in the song that's on. Not on a live stream opened mid-way: its clock doesn't start at 0.
+    private func skipAds() {
+        guard let cur = current, cur.base == 0, pendingSeek == nil, let list = skips[cur.track.id], !list.isEmpty else { return }
+        let t = cur.item.currentTime().seconds
+        guard t.isFinite, let seg = list.first(where: { $0.count == 2 && t >= $0[0] - 0.05 && t < $0[1] - 0.3 }) else { return }
+        let d = duration()
+        if d > 0 && seg[1] >= d - 1 { return }
+        cur.item.seek(to: CMTime(seconds: seg[1], preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.changed() }
+        }
+    }
+
     private func applyVolume() {
         player.volume = userVolume * (current?.gain ?? 1)
     }
@@ -401,6 +429,7 @@ final class NativeSolo {
         cueSeq += 1
         let s = cueSeq
         let track = list[n]
+        loadSkips(track)
         Task { @MainActor in
             let next: Playing
             if let d = await direct(track) {
@@ -447,6 +476,7 @@ final class NativeSolo {
             current = q.playing
             queued = nil
             applyVolume()
+            skipAds()
             heardSeconds = 0
             retries[q.playing.track.id] = 0
             changed()
@@ -533,12 +563,14 @@ final class NativeSolo {
     }
 
     private func statusChanged() {
+        if player.timeControlStatus == .playing { skipAds() }
         if wantPlay && player.timeControlStatus == .playing { endTask() }
         changed()
     }
 
     private func tick() {
         if current != nil && player.timeControlStatus == .playing { heardSeconds += 1 }
+        skipAds()
         if let s = sleepAt, Date() >= s {
             sleepAt = nil
             if wantPlay { pause() }
