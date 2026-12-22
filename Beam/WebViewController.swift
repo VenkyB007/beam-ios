@@ -43,9 +43,11 @@ final class WebViewController: UIViewController {
     window.RideWaveApp.bars = function (color, light) {
       window.webkit.messageHandlers.rideWaveBars.postMessage(JSON.stringify({ color: String(color), light: !!light }));
     };
+    window.RideWaveApp.haptic = function () { window.webkit.messageHandlers.rideWaveBars.postMessage('haptic'); };
     """
 
     private var lightPage = false
+    private let tick = UISelectionFeedbackGenerator()
     override var preferredStatusBarStyle: UIStatusBarStyle { lightPage ? .darkContent : .lightContent }
 
     override func loadView() {
@@ -332,6 +334,7 @@ extension WebViewController: WKScriptMessageHandler {
               let url = URL(string: "https://\(origin.host)"), Self.isInApp(url),
               let json = message.body as? String else { return }
         switch message.name {
+        case "rideWaveBars" where json == "haptic": tick.selectionChanged() // tab change (public/js/tabswipe.js)
         case "rideWaveBars": applyBars(json: json)
         case "rideWaveSolo": solo.handle(json: json)
         default: nowPlaying.update(json: json)
