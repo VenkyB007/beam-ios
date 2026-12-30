@@ -48,10 +48,10 @@ final class NativeSolo {
     private var list: [Track] = []
     private var index = -1
     private var v = 0
-    private var base = Config.radioURL
+    private var base = UserDefaults.standard.url(forKey: "solo.base") ?? Config.radioURL
     private var key = ""
     private var keyAt = Date.distantPast
-    private var userKey = ""
+    private var userKey = UserDefaults.standard.string(forKey: "solo.userKey") ?? "" // kept for CarPlay, which may start before the page
     private var quality = "hi"
     private var vibes: [String] = []
     private var repeatMode = "off"
@@ -127,20 +127,31 @@ final class NativeSolo {
         case "stop": stop()
         case "volume": userVolume = Float(max(0, min(1, num(o["volume"])))); applyVolume()
         case "ack": ack(o)
-        case "sync": report(full: true)
+        case "sync": remember(o); report(full: true)
         default: break
         }
     }
 
     /// The queue in play order (`tracks`, `index` = the song that's on) and the settings that go
     /// with it. `restart`: start tracks[index] now (a tap); otherwise the song that's on carries on.
+    /// The page's radio and identity (in `queue` and `sync`), kept so CarPlay can show the library on its own.
+    private func remember(_ o: [String: Any]) {
+        if let s = o["base"] as? String, let u = URL(string: s), u.scheme == "https", WebViewController.isInApp(u) {
+            base = u
+            UserDefaults.standard.set(u, forKey: "solo.base")
+        }
+        if let u = o["userKey"] as? String, !u.isEmpty {
+            userKey = u
+            UserDefaults.standard.set(u, forKey: "solo.userKey")
+        }
+    }
+
     private func queue(_ o: [String: Any]) {
-        if let s = o["base"] as? String, let u = URL(string: s), u.scheme == "https", WebViewController.isInApp(u) { base = u }
+        remember(o)
         if let k = o["key"] as? String, !k.isEmpty, k != key {
             key = k
             keyAt = Date(timeIntervalSince1970: num(o["keyAt"]) / 1000)
         }
-        if let u = o["userKey"] as? String { userKey = u }
         if let q = o["quality"] as? String { quality = q == "lo" ? "lo" : "hi" }
         vibes = (o["vibes"] as? [String]) ?? []
         repeatMode = (o["repeat"] as? String) ?? "off"
@@ -173,6 +184,28 @@ final class NativeSolo {
             resumeAt = num(o["position"])
         }
         report()
+    }
+
+    // ───────── CarPlay ─────────
+
+    /// The listener's liked songs, playlists and recent songs from the radio, or nil before the page
+    /// has ever told the app who they are.
+    func library() async -> [String: Any]? {
+        guard !userKey.isEmpty, let r = try? await request("/api/library"), r.1 == 200 else { return nil }
+        return (try? JSONSerialization.jsonObject(with: r.0)) as? [String: Any]
+    }
+
+    /// A song tapped on the car's screen: play `tracks` from `at`. The page takes this queue over
+    /// (its `v` is ahead of the page's own, see NativeSoloPlayer._fromApp in public/js/solo.js).
+    func playFromCar(_ tracks: [[String: Any]], at i: Int) {
+        let fresh = tracks.compactMap { d in (d["id"] as? String).map { Track(id: $0, raw: d) } }
+        guard fresh.indices.contains(i) else { return }
+        finishHeard()
+        list = fresh
+        index = i
+        v += 1000
+        start(at: 0, play: true)
+        report(full: true)
     }
 
     // ───────── commands (page, lock screen, headset) ─────────

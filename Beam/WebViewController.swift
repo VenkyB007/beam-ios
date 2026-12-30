@@ -19,6 +19,10 @@ final class WebViewController: UIViewController {
     private let signIn = SignInHandoff()
     private let downloads = Downloads()
     private let solo = NativeSolo()
+    /// The phone's screen and CarPlay share one page and one player: CarPlay may connect first
+    /// (the phone in a pocket), and then sets this up without a window.
+    static let shared = WebViewController()
+    var soloPlayer: NativeSolo { solo }
 
     /// window.RideWaveApp for the page (public/js/native.js). No update(): TestFlight / the App
     /// Store update this app, so the page never offers the APK here.

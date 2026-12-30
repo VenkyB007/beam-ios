@@ -19,7 +19,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let scene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: scene)
         window.backgroundColor = Config.background
-        window.rootViewController = WebViewController()
+        window.rootViewController = WebViewController.shared
         window.makeKeyAndVisible()
         self.window = window
     }

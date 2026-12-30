@@ -7,7 +7,7 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "1.13"
+    MARKETING_VERSION: "1.14"
     CURRENT_PROJECT_VERSION: "1"
     # Your Apple Developer team ID (developer.apple.com → Membership). CI passes it in instead.
     DEVELOPMENT_TEAM: ""
@@ -27,3 +27,4 @@ targets:
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: Beam.entitlements # CarPlay audio (Apple-granted, 2026-12)
