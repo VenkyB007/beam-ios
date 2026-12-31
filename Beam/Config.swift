@@ -1,8 +1,9 @@
 import UIKit
 
 enum Config {
-    /// The web app. Since 1.9 beam. runs on the always-on server (AWS Lightsail), not the laptop.
-    static let radioURL = URL(string: "https://beam.nikolatesla.co.in")!
+    /// The web app, on the always-on server (AWS Lightsail). Since 1.15 the app opens beam-cloud. directly:
+    /// going through beam. re-sent its frozen storage on every launch (an old solo queue kept coming back).
+    static let radioURL = URL(string: "https://beam-cloud.nikolatesla.co.in")!
     /// Where the app opens. (Until 1.8 a first launch visited kacheri. once so its page could hop
     /// the phone's library to beam.; kacheri. is gone now, so the app opens beam. directly.)
     static var startURL: URL { radioURL }
